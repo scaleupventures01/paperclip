@@ -6,6 +6,7 @@ const mockActivityService = vi.hoisted(() => ({
   list: vi.fn(),
   forIssue: vi.fn(),
   runsForIssue: vi.fn(),
+  runLineageForIssue: vi.fn(),
   issuesForRun: vi.fn(),
   create: vi.fn(),
 }));
@@ -259,7 +260,77 @@ describe.sequential("activity routes", () => {
     expect(mockIssueService.getByIdentifier).toHaveBeenCalledWith("PC1A2-475");
     expect(mockIssueService.getById).not.toHaveBeenCalled();
     expect(mockActivityService.runsForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1");
+    expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
     expect(res.body).toEqual([{ runId: "run-1", adapterType: "codex_local" }]);
+  });
+
+  it.each([
+    { overflow: false, runCount: 1, runs: [{ runId: "run-1", contextIssueId: "issue-uuid-1" }] },
+    { overflow: true },
+  ])("returns the scoped lineage envelope when overflow is $overflow", async (lineage) => {
+    const observation = "00000000-0000-4000-8000-000000000001";
+    mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-uuid-1", companyId: "company-1" });
+    mockActivityService.runLineageForIssue.mockResolvedValue(lineage);
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get("/api/issues/pc1a2-475/runs")
+      .query({ view: "lineage", observation }));
+
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+    expect(res.body).toEqual({
+      schema: "issue-run-lineage/v1",
+      observation,
+      issueId: "issue-uuid-1",
+      companyId: "company-1",
+      ...lineage,
+    });
+    expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+      action: "issue:read",
+      resource: expect.objectContaining({ issueId: "issue-uuid-1", companyId: "company-1" }),
+    }));
+    expect(mockActivityService.runLineageForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1");
+    expect(mockActivityService.runsForIssue).not.toHaveBeenCalled();
+  });
+
+  it.each(["full", "lineage"])("conceals foreign-company issues from the %s view", async (view) => {
+    mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-uuid-2", companyId: "company-2" });
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get("/api/issues/pc1a2-475/runs")
+      .query({ view, observation: "00000000-0000-4000-8000-000000000001" }));
+
+    expect(res.status).toBe(404);
+    expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
+    expect(mockActivityService.runsForIssue).not.toHaveBeenCalled();
+  });
+
+  it("enforces issue read policy before accessing lineage", async () => {
+    mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-uuid-1", companyId: "company-1" });
+    mockAccessService.decide.mockResolvedValue({ allowed: false });
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get("/api/issues/pc1a2-475/runs")
+      .query({ view: "lineage", observation: "00000000-0000-4000-8000-000000000001" }));
+
+    expect(res.status).toBe(403);
+    expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
+    expect(mockActivityService.runsForIssue).not.toHaveBeenCalled();
+  });
+
+  it("rejects a lineage request with an invalid observation ID", async () => {
+    mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-uuid-1", companyId: "company-1" });
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get("/api/issues/pc1a2-475/runs?view=lineage&observation=invalid"));
+
+    expect(res.status).toBe(400);
+    expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
+    expect(mockActivityService.runsForIssue).not.toHaveBeenCalled();
   });
 
   it("requires company access before creating activity events", async () => {

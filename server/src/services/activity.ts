@@ -30,6 +30,8 @@ export interface ActivityFilters {
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
 const MAX_ACTIVITY_LIMIT = 500;
+// The sampler accepts fewer than 50 rows. Fetch one extra row to detect overflow.
+const ISSUE_RUN_LINEAGE_LIMIT = 49;
 
 export function normalizeActivityLimit(limit: number | undefined) {
   if (!Number.isFinite(limit)) return DEFAULT_ACTIVITY_LIMIT;
@@ -113,6 +115,24 @@ export function activityService(db: Db) {
       ))
     end
   `.as("resultJson");
+
+  const issueRunAgentJoin = and(
+    eq(agents.id, heartbeatRuns.agentId),
+    eq(agents.companyId, heartbeatRuns.companyId),
+  );
+
+  function issueRunMembership(companyId: string, issueId: string) {
+    return and(
+      eq(heartbeatRuns.companyId, companyId),
+      or(
+        eq(heartbeatRuns.nativeIssueId, issueId),
+        and(
+          isNull(heartbeatRuns.nativeIssueId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      ),
+    );
+  }
 
   function countValue(value: unknown) {
     const parsed = Number(value ?? 0);
@@ -379,6 +399,28 @@ export function activityService(db: Db) {
         )
         .orderBy(desc(activityLog.createdAt)),
 
+    runLineageForIssue: async (companyId: string, issueId: string) => {
+      const runs = await db
+        .select({
+          runId: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+          nativeIssueId: heartbeatRuns.nativeIssueId,
+          contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+          createdAt: heartbeatRuns.createdAt,
+          startedAt: heartbeatRuns.startedAt,
+          finishedAt: heartbeatRuns.finishedAt,
+        })
+        .from(heartbeatRuns)
+        .innerJoin(agents, issueRunAgentJoin)
+        .where(issueRunMembership(companyId, issueId))
+        .orderBy(desc(heartbeatRuns.createdAt))
+        .limit(ISSUE_RUN_LINEAGE_LIMIT + 1);
+
+      if (runs.length > ISSUE_RUN_LINEAGE_LIMIT) return { overflow: true } as const;
+      return { overflow: false, runCount: runs.length, runs } as const;
+    },
+
     runsForIssue: async (companyId: string, issueId: string) => {
       scheduleRunLivenessBackfill(companyId, issueId);
       const runs = await db
@@ -413,25 +455,8 @@ export function activityService(db: Db) {
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
         })
         .from(heartbeatRuns)
-        .innerJoin(
-          agents,
-          and(
-            eq(agents.id, heartbeatRuns.agentId),
-            eq(agents.companyId, heartbeatRuns.companyId),
-          ),
-        )
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            or(
-              eq(heartbeatRuns.nativeIssueId, issueId),
-              and(
-                isNull(heartbeatRuns.nativeIssueId),
-                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-              ),
-            ),
-          ),
-        )
+        .innerJoin(agents, issueRunAgentJoin)
+        .where(issueRunMembership(companyId, issueId))
         .orderBy(desc(heartbeatRuns.createdAt));
 
       if (runs.length === 0) return runs;

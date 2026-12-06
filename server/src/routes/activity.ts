@@ -352,6 +352,20 @@ export function activityRoutes(db: Db) {
     const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    if (req.query.view === "lineage") {
+      const observation = z.string().uuid().safeParse(req.query.observation);
+      if (!observation.success) throw badRequest("Invalid observation ID");
+      const lineage = await svc.runLineageForIssue(issue.companyId, issue.id);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({
+        schema: "issue-run-lineage/v1",
+        observation: observation.data,
+        companyId: issue.companyId,
+        issueId: issue.id,
+        ...lineage,
+      });
+      return;
+    }
     const result = await svc.runsForIssue(issue.companyId, issue.id);
     res.json(result);
   });
