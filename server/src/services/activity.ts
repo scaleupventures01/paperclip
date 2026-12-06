@@ -1,5 +1,5 @@
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -15,7 +15,7 @@ import {
   issueWorkProducts,
   workspaceOperations,
 } from "@paperclipai/db";
-import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
+import { HEARTBEAT_RUN_STATUSES, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
@@ -30,6 +30,10 @@ export interface ActivityFilters {
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
 const MAX_ACTIVITY_LIMIT = 500;
+// The sampler accepts fewer than 50 rows. Fetch one extra row to detect overflow.
+const ISSUE_RUN_LINEAGE_LIMIT = 49;
+const ISSUE_RUN_TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+const ISSUE_RUN_STATUSES: ReadonlySet<string> = new Set(HEARTBEAT_RUN_STATUSES);
 
 export function normalizeActivityLimit(limit: number | undefined) {
   if (!Number.isFinite(limit)) return DEFAULT_ACTIVITY_LIMIT;
@@ -113,6 +117,24 @@ export function activityService(db: Db) {
       ))
     end
   `.as("resultJson");
+
+  const issueRunAgentJoin = and(
+    eq(agents.id, heartbeatRuns.agentId),
+    eq(agents.companyId, heartbeatRuns.companyId),
+  );
+
+  function issueRunMembership(companyId: string, issueId: string) {
+    return and(
+      eq(heartbeatRuns.companyId, companyId),
+      or(
+        eq(heartbeatRuns.nativeIssueId, issueId),
+        and(
+          isNull(heartbeatRuns.nativeIssueId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      ),
+    );
+  }
 
   function countValue(value: unknown) {
     const parsed = Number(value ?? 0);
@@ -379,6 +401,39 @@ export function activityService(db: Db) {
         )
         .orderBy(desc(activityLog.createdAt)),
 
+    runLineageForIssue: async (companyId: string, issueId: string, since: Date) => {
+      const runs = await db
+        .select({
+          runId: heartbeatRuns.id,
+          agentId: heartbeatRuns.agentId,
+          status: heartbeatRuns.status,
+          nativeIssueId: heartbeatRuns.nativeIssueId,
+          contextIssueId: sql<string | null>`case when ${heartbeatRuns.nativeIssueId} is null
+            then ${heartbeatRuns.contextSnapshot} ->> 'issueId' end`,
+          createdAt: heartbeatRuns.createdAt,
+          startedAt: heartbeatRuns.startedAt,
+          finishedAt: heartbeatRuns.finishedAt,
+        })
+        .from(heartbeatRuns)
+        .innerJoin(agents, issueRunAgentJoin)
+        .where(and(
+          issueRunMembership(companyId, issueId),
+          or(
+            gte(heartbeatRuns.createdAt, since),
+            gte(heartbeatRuns.startedAt, since),
+            gte(heartbeatRuns.finishedAt, since),
+            notInArray(heartbeatRuns.status, ISSUE_RUN_TERMINAL_STATUSES),
+          ),
+        ))
+        .limit(ISSUE_RUN_LINEAGE_LIMIT + 1);
+
+      if (runs.length > ISSUE_RUN_LINEAGE_LIMIT) return { overflow: true } as const;
+      if (runs.some((run) => !ISSUE_RUN_STATUSES.has(run.status))) {
+        throw new Error("Issue run lineage contains an unrecognized status");
+      }
+      return { overflow: false, runCount: runs.length, runs } as const;
+    },
+
     runsForIssue: async (companyId: string, issueId: string) => {
       scheduleRunLivenessBackfill(companyId, issueId);
       const runs = await db
@@ -413,25 +468,8 @@ export function activityService(db: Db) {
           contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
         })
         .from(heartbeatRuns)
-        .innerJoin(
-          agents,
-          and(
-            eq(agents.id, heartbeatRuns.agentId),
-            eq(agents.companyId, heartbeatRuns.companyId),
-          ),
-        )
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            or(
-              eq(heartbeatRuns.nativeIssueId, issueId),
-              and(
-                isNull(heartbeatRuns.nativeIssueId),
-                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-              ),
-            ),
-          ),
-        )
+        .innerJoin(agents, issueRunAgentJoin)
+        .where(issueRunMembership(companyId, issueId))
         .orderBy(desc(heartbeatRuns.createdAt));
 
       if (runs.length === 0) return runs;
