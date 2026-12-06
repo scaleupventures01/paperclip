@@ -8284,6 +8284,16 @@ export async function buildPaperclipWakePayload(input: {
     recoveryAction?.returnOwnerAgentId ??
     recoveryAction?.previousOwnerAgentId ??
     null;
+  const wakeReason = readNonEmptyString(input.contextSnapshot.wakeReason);
+  // The run context keeps the recovery ID for audit. A restored assignee
+  // resumes the task without receiving the recovery worker's directive.
+  const restoredToOriginalAssignee =
+    wakeReason === "issue_recovery_action_restored" &&
+    recoveryAction?.status === "resolved" &&
+    recoveryAction.outcome === "restored" &&
+    recoveryAction.sourceIssueId === issueId &&
+    originalAssigneeId !== null &&
+    originalAssigneeId === input.agentId;
   const originalAssignee = originalAssigneeId
     ? await input.db
         .select({ id: agents.id, name: agents.name })
@@ -8317,12 +8327,12 @@ export async function buildPaperclipWakePayload(input: {
         }))
     : [];
   const payload = {
-    reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    reason: wakeReason,
     executionContinuation: input.contextSnapshot.executionContinuation ?? null,
     attachmentOmissions,
     externalChatProvider,
     recovery:
-      !executionAlreadyReconciled && (recoveryAction || recoveryCause)
+      !executionAlreadyReconciled && !restoredToOriginalAssignee && (recoveryAction || recoveryCause)
         ? {
             cause: recoveryAction?.cause ?? recoveryCause,
             failureSummary: readNonEmptyString(recoveryEvidence.failureSummary),
