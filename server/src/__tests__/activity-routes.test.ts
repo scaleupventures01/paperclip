@@ -102,6 +102,8 @@ async function requestApp(
   }
 }
 
+const lineageSince = "2026-01-01T05:00:00.001-05:00";
+
 describe.sequential("activity routes", () => {
   beforeEach(() => {
     for (const mock of Object.values(mockActivityService)) mock.mockReset();
@@ -275,13 +277,14 @@ describe.sequential("activity routes", () => {
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) => request(baseUrl)
       .get("/api/issues/pc1a2-475/runs")
-      .query({ view: "lineage", observation }));
+      .query({ view: "lineage", observation, since: lineageSince }));
 
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("no-store");
     expect(res.body).toEqual({
       schema: "issue-run-lineage/v1",
       observation,
+      since: lineageSince,
       issueId: "issue-uuid-1",
       companyId: "company-1",
       ...lineage,
@@ -290,7 +293,9 @@ describe.sequential("activity routes", () => {
       action: "issue:read",
       resource: expect.objectContaining({ issueId: "issue-uuid-1", companyId: "company-1" }),
     }));
-    expect(mockActivityService.runLineageForIssue).toHaveBeenCalledWith("company-1", "issue-uuid-1");
+    expect(mockActivityService.runLineageForIssue).toHaveBeenCalledWith(
+      "company-1", "issue-uuid-1", new Date("2026-01-01T10:00:00.001Z"),
+    );
     expect(mockActivityService.runsForIssue).not.toHaveBeenCalled();
   });
 
@@ -300,7 +305,7 @@ describe.sequential("activity routes", () => {
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) => request(baseUrl)
       .get("/api/issues/pc1a2-475/runs")
-      .query({ view, observation: "00000000-0000-4000-8000-000000000001" }));
+      .query({ view, observation: "00000000-0000-4000-8000-000000000001", since: lineageSince }));
 
     expect(res.status).toBe(404);
     expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
@@ -314,7 +319,7 @@ describe.sequential("activity routes", () => {
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) => request(baseUrl)
       .get("/api/issues/pc1a2-475/runs")
-      .query({ view: "lineage", observation: "00000000-0000-4000-8000-000000000001" }));
+      .query({ view: "lineage", observation: "00000000-0000-4000-8000-000000000001", since: lineageSince }));
 
     expect(res.status).toBe(403);
     expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
@@ -327,6 +332,25 @@ describe.sequential("activity routes", () => {
     const app = await createApp();
     const res = await requestApp(app, (baseUrl) => request(baseUrl)
       .get("/api/issues/pc1a2-475/runs?view=lineage&observation=invalid"));
+
+    expect(res.status).toBe(400);
+    expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();
+    expect(mockActivityService.runsForIssue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    undefined,
+    "2026-02-30T10:00:00.000Z",
+    "2026-01-01T10:00:00.000",
+    "2026-01-01T10:00:00.000001Z",
+    [lineageSince, lineageSince],
+  ])("rejects an invalid lineage boundary %j before querying runs", async (since) => {
+    mockIssueService.getByIdentifier.mockResolvedValue({ id: "issue-uuid-1", companyId: "company-1" });
+
+    const app = await createApp();
+    const res = await requestApp(app, (baseUrl) => request(baseUrl)
+      .get("/api/issues/pc1a2-475/runs")
+      .query({ view: "lineage", observation: "00000000-0000-4000-8000-000000000001", since }));
 
     expect(res.status).toBe(400);
     expect(mockActivityService.runLineageForIssue).not.toHaveBeenCalled();

@@ -355,11 +355,14 @@ export function activityRoutes(db: Db) {
     if (req.query.view === "lineage") {
       const observation = z.string().uuid().safeParse(req.query.observation);
       if (!observation.success) throw badRequest("Invalid observation ID");
-      const lineage = await svc.runLineageForIssue(issue.companyId, issue.id);
+      const since = z.iso.datetime({ offset: true, precision: 3 }).safeParse(req.query.since);
+      if (!since.success) throw badRequest("since must be an ISO 8601 date-time with milliseconds and timezone");
+      const lineage = await svc.runLineageForIssue(issue.companyId, issue.id, new Date(since.data));
       res.setHeader("Cache-Control", "no-store");
       res.json({
         schema: "issue-run-lineage/v1",
         observation: observation.data,
+        since: since.data,
         companyId: issue.companyId,
         issueId: issue.id,
         ...lineage,

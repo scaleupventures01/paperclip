@@ -8,6 +8,9 @@ const companyId = "company-1";
 const issueId = "issue-1";
 const foreignIssueId = "issue-2";
 const timestamp = "2026-01-01T00:00:00.000Z";
+const since = new Date(timestamp);
+const oldTimestamp = "2025-12-31T23:59:59.999Z";
+const oldRunTimes = { created_at: oldTimestamp, started_at: oldTimestamp, finished_at: oldTimestamp };
 
 function run(id: string, nativeIssueId: string | null, contextIssueId: string, overrides = {}) {
   return {
@@ -75,7 +78,7 @@ describe("issue run lineage", () => {
     ]);
 
     try {
-      const lineage = await service.runLineageForIssue(companyId, issueId);
+      const lineage = await service.runLineageForIssue(companyId, issueId, since);
 
       expect(lineage).toEqual({
         overflow: false,
@@ -95,8 +98,51 @@ describe("issue run lineage", () => {
         ],
       });
       expect(select).toHaveBeenCalledTimes(1);
-      expect(select.mock.calls[0]?.[0]).toMatch(/ limit \$4$/);
-      expect(select.mock.calls[0]?.[1]).toEqual([companyId, issueId, issueId, 50]);
+      expect(select.mock.calls[0]?.[0]).toMatch(/ limit \$\d+$/);
+      expect(select.mock.calls[0]?.[1]).toEqual([
+        companyId, issueId, issueId, timestamp, timestamp, timestamp,
+        "succeeded", "failed", "cancelled", "timed_out", "interrupted", 50,
+      ]);
+    } finally {
+      close();
+    }
+  });
+
+  it("caps only relevant results after excluding 60 historical terminal rows", async () => {
+    const { service, select, close } = fixture([
+      ...Array.from({ length: 60 }, (_, index) => run(`historic-${index}`, issueId, issueId, oldRunTimes)),
+      run("old-interrupted", issueId, issueId, { ...oldRunTimes, status: "interrupted" }),
+      run("created", issueId, issueId, { started_at: null, finished_at: null }),
+      run("started", issueId, issueId, { ...oldRunTimes, started_at: timestamp, finished_at: null }),
+      run("finished", null, issueId, { ...oldRunTimes, finished_at: timestamp }),
+      ...["queued", "running", "scheduled_retry"].map((status) =>
+        run(status, issueId, issueId, { ...oldRunTimes, status, finished_at: null })),
+    ]);
+
+    try {
+      const lineage = await service.runLineageForIssue(companyId, issueId, since);
+
+      expect(lineage.overflow).toBe(false);
+      if (lineage.overflow) throw new Error("Unexpected overflow");
+      expect(lineage.runCount).toBe(6);
+      expect(lineage.runs.map(({ runId }) => runId).sort()).toEqual([
+        "created", "finished", "queued", "running", "scheduled_retry", "started",
+      ]);
+      expect(select).toHaveBeenCalledTimes(1);
+    } finally {
+      close();
+    }
+  });
+
+  it("fails closed on an unrecognized status outside the lookback", async () => {
+    const { service, select, close } = fixture([
+      run("unknown", issueId, issueId, { ...oldRunTimes, status: "unrecognized-status" }),
+    ]);
+
+    try {
+      await expect(service.runLineageForIssue(companyId, issueId, since))
+        .rejects.toThrow("Issue run lineage contains an unrecognized status");
+      expect(select).toHaveBeenCalledTimes(1);
     } finally {
       close();
     }
@@ -108,7 +154,7 @@ describe("issue run lineage", () => {
     );
 
     try {
-      const lineage = await service.runLineageForIssue(companyId, issueId);
+      const lineage = await service.runLineageForIssue(companyId, issueId, since);
 
       if (count < 50) {
         expect(lineage).toEqual({ overflow: false, runCount: count, runs: expect.any(Array) });
